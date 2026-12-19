@@ -1,4 +1,5 @@
 using Microsoft.Build.Construction;
+using Microsoft.VisualStudio.SolutionPersistence.Serializer;
 using System.Xml.Linq;
 
 namespace MSBuild.CompileCommands.Extractor
@@ -10,6 +11,9 @@ namespace MSBuild.CompileCommands.Extractor
     public static class ProjectDiscovery
     {
         public static List<VcProject> GetVcProjectsFromSolution(string solutionPath)
+            => GetSolution(solutionPath).Projects;
+
+        public static VcSolution GetSolution(string solutionPath)
         {
             solutionPath = Path.GetFullPath(solutionPath);
 
@@ -25,7 +29,23 @@ namespace MSBuild.CompileCommands.Extractor
         public static List<string> GetVcProjectPathsFromSolution(string solutionPath) =>
             GetVcProjectsFromSolution(solutionPath).Select(p => p.Path).ToList();
 
-        private static List<VcProject> GetVcProjectsFromSln(string solutionPath)
+        public static IEnumerable<(VcProject Project, ConfigurationPlatform Configuration)> GetMappedProjects(
+            VcSolution solution, string configuration, string platform)
+        {
+            foreach (var project in solution.Projects)
+            {
+                var mapped = solution.ResolveConfiguration(project, configuration, platform);
+                if (mapped == null)
+                {
+                    Console.Error.WriteLine($"Warning: No project configuration mapping for '{configuration}|{platform}' in {project.Name}; skipping.");
+                    continue;
+                }
+
+                yield return (project, mapped);
+            }
+        }
+
+        private static VcSolution GetVcProjectsFromSln(string solutionPath)
         {
             var solutionFile = SolutionFile.Parse(solutionPath);
             var vcxProjects = new List<VcProject>();
@@ -44,70 +64,50 @@ namespace MSBuild.CompileCommands.Extractor
                         Path: project.AbsolutePath,
                         Name: project.ProjectName,
                         ConfigurationPlatforms: configPlatforms
-                    ));
+                    )
+                    {
+                        SolutionConfigurations = project.ProjectConfigurations.ToDictionary(
+                            entry => entry.Key,
+                            entry => new ConfigurationPlatform(entry.Value.ConfigurationName, entry.Value.PlatformName),
+                            StringComparer.OrdinalIgnoreCase)
+                    });
                 }
             }
 
-            return vcxProjects;
+            return new VcSolution(solutionFile.SolutionConfigurations
+                .Select(c => new ConfigurationPlatform(c.ConfigurationName, c.PlatformName)).ToArray(), vcxProjects);
         }
 
-        private static List<VcProject> GetVcProjectsFromSlnx(string solutionPath)
+        private static VcSolution GetVcProjectsFromSlnx(string solutionPath)
         {
             var solutionDir = Path.GetDirectoryName(solutionPath)!;
             var vcxProjects = new List<VcProject>();
-
-            var doc = XDocument.Load(solutionPath);
-            var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
-
-            var projects = doc.Descendants(ns + "Project")
-                .Where(p => p.Attribute("Path") != null);
-
-            foreach (var project in projects)
+            var solution = SolutionSerializers.SlnXml.OpenAsync(solutionPath, CancellationToken.None).GetAwaiter().GetResult();
+            var configurations = solution.BuildTypes
+                .SelectMany(c => solution.Platforms.Select(p => new ConfigurationPlatform(c, p)))
+                .ToArray();
+            foreach (var project in solution.SolutionProjects)
             {
-                var relativePath = project.Attribute("Path")!.Value;
-
+                var relativePath = project.FilePath;
                 if (!relativePath.EndsWith(".vcxproj", StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 var absolutePath = Path.GetFullPath(Path.Combine(solutionDir, relativePath));
-                var projectName = Path.GetFileNameWithoutExtension(relativePath);
-
-                var buildTypes = doc.Descendants(ns + "BuildType")
-                    .Select(b => b.Attribute("Name")?.Value)
-                    .Where(v => v != null)
-                    .Cast<string>()
-                    .ToList();
-
-                var platformElements = doc.Descendants(ns + "Platform")
-                    .Select(p => p.Attribute("Name")?.Value)
-                    .Where(v => v != null)
-                    .Cast<string>()
-                    .ToList();
-
-                if (buildTypes.Count == 0)
+                var mappings = new Dictionary<string, ConfigurationPlatform>(StringComparer.OrdinalIgnoreCase);
+                foreach (var configuration in configurations)
                 {
-                    buildTypes.Add("Debug");
-                    buildTypes.Add("Release");
+                    var mapped = project.GetProjectConfiguration(configuration.Configuration, configuration.Platform);
+                    if (mapped.BuildType != null && mapped.Platform != null)
+                        mappings.Add(configuration.ToString(), new ConfigurationPlatform(mapped.BuildType, mapped.Platform));
                 }
-                if (platformElements.Count == 0)
-                {
-                    platformElements.Add("x64");
-                }
-
-                // .slnx doesn't have per-project config mappings; create cross-product
-                var configPlatforms = buildTypes
-                    .SelectMany(c => platformElements.Select(p => new ConfigurationPlatform(c, p)))
-                    .Distinct()
-                    .ToArray();
-
                 vcxProjects.Add(new VcProject(
                     Path: absolutePath,
-                    Name: projectName,
-                    ConfigurationPlatforms: configPlatforms
-                ));
+                    Name: project.ActualDisplayName,
+                    ConfigurationPlatforms: mappings.Values.Distinct().ToArray()
+                ) { SolutionConfigurations = mappings });
             }
 
-            return vcxProjects;
+            return new VcSolution(configurations, vcxProjects);
         }
 
         /// <summary>

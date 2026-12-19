@@ -78,8 +78,31 @@ namespace MSBuild.CompileCommands.Extractor
                 devEnv.ApplyToEnvironment();
             }
 
-            // Auto-detect via vswhere if VCTargetsPath or VCToolsInstallDir are still missing
-            if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
+            // A Visual Studio MSBuild executable identifies the installation to use for
+            // missing VC paths, unless the user selected a different installation explicitly.
+            if (options.VsPath == null && options.MsBuildPath != null)
+                options.VsPath = VsWhereHelper.FindVsInstallationForMsBuild(options.MsBuildPath);
+
+            if (options.VsPath != null)
+            {
+                options.VsPath = Path.GetFullPath(options.VsPath);
+                if (!Directory.Exists(options.VsPath))
+                {
+                    Console.Error.WriteLine($"Error: Visual Studio installation not found: {options.VsPath}");
+                    Environment.Exit(1);
+                }
+
+                options.VcTargetsPath ??= VsWhereHelper.FindVCTargetsPath(options.VsPath);
+                options.VcToolsInstallDir ??= VsWhereHelper.FindVCToolsInstallDir(options.VsPath);
+                if (options.VcTargetsPath == null && options.VcToolsInstallDir == null)
+                {
+                    Console.Error.WriteLine($"Error: No VC targets or tools found in Visual Studio installation '{options.VsPath}'. Specify their paths explicitly if using a custom toolchain.");
+                    Environment.Exit(1);
+                }
+                if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
+                    Console.Error.WriteLine($"Warning: Some VC toolchain paths could not be found in Visual Studio installation '{options.VsPath}'.");
+            }
+            else if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
             {
                 var vsResult = VsWhereHelper.DetectVisualStudio(options.EnableLogger);
                 if (vsResult != null)
@@ -93,17 +116,24 @@ namespace MSBuild.CompileCommands.Extractor
                 }
             }
 
+            WarnOnMixedVisualStudioToolchains(options);
+
             // Register MSBuild early, needed for SolutionFile.Parse() in validation
             // and for in-process extraction. Out-of-process mode also needs it for
             // solution parsing even though extraction uses a separate MSBuild process.
             bool isOutOfProcess = options.MsBuildPath != null;
 
             if (options.EnableLogger)
+            {
                 Console.WriteLine(isOutOfProcess
                     ? $"Mode: Out-of-process (MSBuild: {options.MsBuildPath})"
                     : "Mode: In-process");
+                Console.WriteLine($"Visual Studio toolchain: {options.VsPath ?? "(not selected)"}");
+                Console.WriteLine($"VC targets: {options.VcTargetsPath ?? "(not selected)"}");
+                Console.WriteLine($"VC tools: {options.VcToolsInstallDir ?? "(not selected)"}");
+            }
 
-            RegisterMSBuild(options.VsPath, options.EnableLogger);
+            RegisterMSBuild(options.EnableLogger);
             SetVcTargetsPath(options.VcTargetsPath);
 
             // Validate configuration/platform
@@ -150,7 +180,7 @@ namespace MSBuild.CompileCommands.Extractor
                 if (options.EmitCCppProperties)
                 {
                     var baseDir = Path.GetDirectoryName(Path.GetFullPath(outputPath)) ?? ".";
-                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir);
+                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir, commands);
                 }
                 if (options.Validate)
                     ClExeValidator.Run(commands);
@@ -161,16 +191,32 @@ namespace MSBuild.CompileCommands.Extractor
         {
             foreach (var sln in options.Solutions)
             {
-                var projects = ProjectDiscovery.GetVcProjectsFromSolution(sln);
+                var solution = ProjectDiscovery.GetSolution(sln);
+                if (!solution.HasConfiguration(options.Configuration, options.Platform))
+                {
+                    if (options.AllConfigurations)
+                        continue;
+
+                    var available = string.Join(", ", solution.ConfigurationPlatforms.Select(cp => cp.ToString()));
+                    Console.Error.WriteLine($"Error: Solution configuration '{options.Configuration}|{options.Platform}' not found in {Path.GetFileName(sln)}. Available: {available}");
+                    Environment.Exit(1);
+                }
                 var errors = new List<string>();
 
-                foreach (var project in projects)
+                foreach (var project in solution.Projects)
                 {
-                    if (!project.HasConfigurationPlatform(options.Configuration, options.Platform))
+                    var mapped = solution.ResolveConfiguration(project, options.Configuration, options.Platform);
+                    if (mapped == null)
                     {
-                        var available = string.Join(", ", project.ConfigurationPlatforms.Select(cp => cp.ToString()));
-                        errors.Add($"Configuration '{options.Configuration}|{options.Platform}' not found in {project.Name}. Available: {available}");
+                        if (options.Strict)
+                            errors.Add($"No project configuration mapping for '{options.Configuration}|{options.Platform}' in {project.Name}.");
+                        continue;
                     }
+
+                    var error = ProjectDiscovery.ValidateConfigurationPlatform(
+                        project.Path, mapped.Configuration, mapped.Platform);
+                    if (error != null)
+                        errors.Add(error);
                 }
 
                 if (errors.Count > 0)
@@ -189,6 +235,8 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var proj in options.Projects)
             {
+                if (options.AllConfigurations && !HasProjectConfiguration(proj, options.Configuration, options.Platform))
+                    continue;
                 var validationError = ProjectDiscovery.ValidateConfigurationPlatform(
                     proj, options.Configuration, options.Platform);
                 if (validationError != null)
@@ -222,6 +270,16 @@ namespace MSBuild.CompileCommands.Extractor
             var savedConfig = options.Configuration;
             var savedPlatform = options.Platform;
 
+            if (options.Strict)
+            {
+                foreach (var cp in configPlatforms)
+                {
+                    options.Configuration = cp.Configuration;
+                    options.Platform = cp.Platform;
+                    ValidateConfigurations(options);
+                }
+            }
+
             foreach (var cp in configPlatforms)
             {
                 Console.WriteLine($"  Extracting: {cp}...");
@@ -230,6 +288,8 @@ namespace MSBuild.CompileCommands.Extractor
 
                 try
                 {
+                    if (!options.Strict)
+                        ValidateConfigurations(options);
                     bool isMultiInput = options.Solutions.Length + options.Projects.Length > 1;
                     List<CompileCommand> commands;
                     if (isMultiInput)
@@ -275,7 +335,7 @@ namespace MSBuild.CompileCommands.Extractor
                 if (options.EmitCCppProperties)
                 {
                     var baseDir = Path.GetDirectoryName(Path.GetFullPath(outputPath)) ?? ".";
-                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir);
+                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir, allCommands);
                 }
             }
         }
@@ -286,8 +346,7 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var sln in options.Solutions)
             {
-                all.AddRange(ProjectDiscovery.GetVcProjectsFromSolution(sln)
-                    .SelectMany(p => p.ConfigurationPlatforms));
+                all.AddRange(ProjectDiscovery.GetSolution(sln).ConfigurationPlatforms);
             }
 
             foreach (var proj in options.Projects)
@@ -295,8 +354,13 @@ namespace MSBuild.CompileCommands.Extractor
                 all.AddRange(ProjectDiscovery.GetProjectConfigurations(proj));
             }
 
-            return all.Distinct().ToList();
+            return all.DistinctBy(cp => cp.ToString(), StringComparer.OrdinalIgnoreCase).ToList();
         }
+
+        static bool HasProjectConfiguration(string project, string configuration, string platform) =>
+            ProjectDiscovery.GetProjectConfigurations(project).Any(cp =>
+                cp.Configuration.Equals(configuration, StringComparison.OrdinalIgnoreCase) &&
+                cp.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase));
 
         static string GetOutputDirectory(CommandLineOptions options)
         {
@@ -333,6 +397,10 @@ namespace MSBuild.CompileCommands.Extractor
                     options.MsBuildPath!, options.Solution, options.Configuration, options.Platform,
                     options.EnableLogger, options.VcToolsInstallDir, options.VcTargetsPath,
                     clPath: options.ClPath,
+                    msbuildProperties: options.MsBuildProperties,
+                    msbuildEnv: options.MsBuildEnv,
+                    launcher: ParseLauncher(options.MsBuildLauncher),
+                    includePathOrder: ParseIncludePathOrder(options.IncludePathOrder),
                     emitDefaults: options.EmitDefaults, mergeDefaults: options.MergeDefaults);
             }
             else
@@ -358,6 +426,9 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var sln in options.Solutions)
             {
+                if (options.AllConfigurations &&
+                    !ProjectDiscovery.GetSolution(sln).HasConfiguration(options.Configuration, options.Platform))
+                    continue;
                 Console.WriteLine($"Extracting from solution: {Path.GetFileName(sln)}...");
                 try
                 {
@@ -389,6 +460,8 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var proj in options.Projects)
             {
+                if (options.AllConfigurations && !HasProjectConfiguration(proj, options.Configuration, options.Platform))
+                    continue;
                 Console.WriteLine($"Extracting from project: {Path.GetFileName(proj)}...");
                 try
                 {
@@ -502,51 +575,28 @@ namespace MSBuild.CompileCommands.Extractor
             return Path.Combine(dir, filename);
         }
 
-        static void RegisterMSBuild(string? vsPath, bool enableLogger = false)
+        static void WarnOnMixedVisualStudioToolchains(CommandLineOptions options)
         {
-            if (vsPath != null)
+            var roots = new[]
             {
-                var possiblePaths = new[]
-                {
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin", "amd64"),
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin"),
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin", "x86"),
-                };
+                options.VsPath,
+                options.MsBuildPath == null ? null : VsWhereHelper.FindVsInstallationForMsBuild(options.MsBuildPath),
+                options.VcTargetsPath == null ? null : VsWhereHelper.FindVsInstallationForVcTargets(options.VcTargetsPath),
+                options.VcToolsInstallDir == null ? null : VsWhereHelper.FindVsInstallationForVcTools(options.VcToolsInstallDir)
+            }.Where(path => path != null).Select(path => Path.GetFullPath(path!).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-                foreach (var msbuildPath in possiblePaths)
-                {
-                    if (Directory.Exists(msbuildPath) && File.Exists(Path.Combine(msbuildPath, "MSBuild.dll")))
-                    {
-                        if (enableLogger)
-                            Console.WriteLine($"MSBuild: Using --vs-path: {msbuildPath}");
-                        MSBuildLocator.RegisterMSBuildPath(msbuildPath);
-                        return;
-                    }
-                }
+            if (roots.Length > 1)
+                Console.Error.WriteLine($"Warning: MSBuild and VC toolchain paths refer to different Visual Studio installations: {string.Join(", ", roots)}. Explicit paths are preserved.");
+        }
 
-                Console.Error.WriteLine($"Warning: Could not find MSBuild in {vsPath}, falling back to discovery");
-            }
-
-            var instances = MSBuildLocator.QueryVisualStudioInstances()
-                .Where(i => i.DiscoveryType == DiscoveryType.VisualStudioSetup)
-                .OrderByDescending(i => i.Version)
-                .ToList();
-
+        static void RegisterMSBuild(bool enableLogger = false)
+        {
+            // Visual Studio's MSBuild binaries target .NET Framework. This .NET host
+            // must load the SDK MSBuild; --vs-path selects the VC toolchain instead.
+            var instance = MSBuildLocator.RegisterDefaults();
             if (enableLogger)
-            {
-                Console.WriteLine("MSBuild Discovery:");
-                foreach (var inst in MSBuildLocator.QueryVisualStudioInstances())
-                {
-                    var marker = instances.Count > 0 && inst == instances[0] ? " <-- selected" : "";
-                    Console.WriteLine($"  [{inst.DiscoveryType}] {inst.Name} v{inst.Version} @ {inst.MSBuildPath}{marker}");
-                }
-                Console.WriteLine();
-            }
-
-            if (instances.Count > 0)
-                MSBuildLocator.RegisterInstance(instances[0]);
-            else
-                MSBuildLocator.RegisterDefaults();
+                Console.WriteLine($"In-process MSBuild: {instance.MSBuildPath}");
         }
 
         private static MsBuildLauncher ParseLauncher(string s) => s.ToLowerInvariant() switch

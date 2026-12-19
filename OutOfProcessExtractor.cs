@@ -1146,18 +1146,34 @@ namespace MSBuild.CompileCommands.Extractor
             bool mergeDefaults = false)
         {
             var solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
-            var projects = ProjectDiscovery.GetVcProjectsFromSolution(solutionPath);
+            var solution = ProjectDiscovery.GetSolution(solutionPath);
             var allCommands = new List<CompileCommand>();
+            Dictionary<string, string>? solutionProperties = null;
+            if (msbuildProperties != null)
+            {
+                solutionProperties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                bool ignoredConfigurationOrPlatform = false;
+                foreach (var property in msbuildProperties)
+                {
+                    if (property.Key.Equals("Configuration", StringComparison.OrdinalIgnoreCase) ||
+                        property.Key.Equals("Platform", StringComparison.OrdinalIgnoreCase))
+                        ignoredConfigurationOrPlatform = true;
+                    else
+                        solutionProperties[property.Key] = property.Value;
+                }
+                if (ignoredConfigurationOrPlatform)
+                    Console.Error.WriteLine("Warning: Configuration and Platform MSBuild property overrides are ignored for solution inputs; use the solution configuration options instead.");
+            }
 
-            foreach (var project in projects)
+            foreach (var (project, mapped) in ProjectDiscovery.GetMappedProjects(solution, configuration, platform))
             {
                 try
                 {
                     var extractor = new OutOfProcessExtractor(
-                        msbuildPath, project.Path, configuration, platform, enableLogger,
+                        msbuildPath, project.Path, mapped.Configuration, mapped.Platform, enableLogger,
                         solutionDir, vcToolsInstallDir, vcTargetsPath,
                         clPath,
-                        msbuildProperties: msbuildProperties,
+                        msbuildProperties: solutionProperties,
                         msbuildEnv: msbuildEnv,
                         launcher: launcher,
                         includePathOrder: includePathOrder,

@@ -1091,15 +1091,15 @@ namespace MSBuild.CompileCommands.Extractor
             bool emitDefaults = false, bool mergeDefaults = false)
         {
             var solutionDir = Path.GetDirectoryName(Path.GetFullPath(solutionPath))!;
-            var projects = ProjectDiscovery.GetVcProjectsFromSolution(solutionPath);
+            var solution = ProjectDiscovery.GetSolution(solutionPath);
             var allCommands = new List<CompileCommand>();
 
-            foreach (var project in projects)
+            foreach (var (project, mapped) in ProjectDiscovery.GetMappedProjects(solution, configuration, platform))
             {
                 try
                 {
                     var extractor = new InProcessExtractor(
-                        project.Path, configuration, platform, enableLogger, solutionDir, vcToolsInstallDir,
+                        project.Path, mapped.Configuration, mapped.Platform, enableLogger, solutionDir, vcToolsInstallDir,
                         emitDefaults, mergeDefaults);
                     allCommands.AddRange(extractor.ExtractCompileCommands());
                 }
