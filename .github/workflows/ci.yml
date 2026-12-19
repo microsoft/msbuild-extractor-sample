@@ -33,3 +33,6 @@ jobs:
 
       - name: Build (Release)
         run: dotnet build msbuild-extractor-sample.csproj --configuration Release --no-restore -warnaserror
+
+      - name: Test solution configuration mappings
+        run: dotnet test tests\SolutionMapping.Tests\SolutionMapping.Tests.csproj --configuration Debug

@@ -14,8 +14,20 @@ namespace MSBuild.CompileCommands.Extractor
         /// Generate a .vscode/c_cpp_properties.json that references the compile_commands.json,
         /// and a .vscode/settings.json that turns on cpptools squiggles and verbose logging.
         /// </summary>
-        public static void GenerateCCppProperties(string compileCommandsPath, string platform, string baseDir)
+        public static void GenerateCCppProperties(string compileCommandsPath, string platform, string baseDir,
+            IEnumerable<CompileCommand>? commands = null)
         {
+            var platforms = commands?
+                .Select(c => c.Platform)
+                .Where(p => !string.IsNullOrEmpty(p))
+                .Select(p => NormalizePlatform(p!))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray() ?? [];
+            if (platforms.Length == 1)
+                platform = platforms[0];
+            else if (platforms.Length > 1)
+                Console.Error.WriteLine("Warning: Multiple project platforms were extracted; the global IntelliSense mode is only a fallback for files without compile commands.");
+
             var vsCodeDir = Path.Combine(baseDir, ".vscode");
             Directory.CreateDirectory(vsCodeDir);
 
@@ -107,5 +119,12 @@ namespace MSBuild.CompileCommands.Extractor
             File.WriteAllText(settingsPath, settingsJson);
             Console.WriteLine($"Wrote {settingsPath}");
         }
+
+        private static string NormalizePlatform(string platform) => platform.ToLowerInvariant() switch
+        {
+            "win32" or "x86" => "x86",
+            "arm64ec" => "arm64",
+            _ => platform
+        };
     }
 }

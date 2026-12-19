@@ -150,7 +150,7 @@ namespace MSBuild.CompileCommands.Extractor
                 if (options.EmitCCppProperties)
                 {
                     var baseDir = Path.GetDirectoryName(Path.GetFullPath(outputPath)) ?? ".";
-                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir);
+                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir, commands);
                 }
                 if (options.Validate)
                     ClExeValidator.Run(commands);
@@ -161,16 +161,32 @@ namespace MSBuild.CompileCommands.Extractor
         {
             foreach (var sln in options.Solutions)
             {
-                var projects = ProjectDiscovery.GetVcProjectsFromSolution(sln);
+                var solution = ProjectDiscovery.GetSolution(sln);
+                if (!solution.HasConfiguration(options.Configuration, options.Platform))
+                {
+                    if (options.AllConfigurations)
+                        continue;
+
+                    var available = string.Join(", ", solution.ConfigurationPlatforms.Select(cp => cp.ToString()));
+                    Console.Error.WriteLine($"Error: Solution configuration '{options.Configuration}|{options.Platform}' not found in {Path.GetFileName(sln)}. Available: {available}");
+                    Environment.Exit(1);
+                }
                 var errors = new List<string>();
 
-                foreach (var project in projects)
+                foreach (var project in solution.Projects)
                 {
-                    if (!project.HasConfigurationPlatform(options.Configuration, options.Platform))
+                    var mapped = solution.ResolveConfiguration(project, options.Configuration, options.Platform);
+                    if (mapped == null)
                     {
-                        var available = string.Join(", ", project.ConfigurationPlatforms.Select(cp => cp.ToString()));
-                        errors.Add($"Configuration '{options.Configuration}|{options.Platform}' not found in {project.Name}. Available: {available}");
+                        if (options.Strict)
+                            errors.Add($"No project configuration mapping for '{options.Configuration}|{options.Platform}' in {project.Name}.");
+                        continue;
                     }
+
+                    var error = ProjectDiscovery.ValidateConfigurationPlatform(
+                        project.Path, mapped.Configuration, mapped.Platform);
+                    if (error != null)
+                        errors.Add(error);
                 }
 
                 if (errors.Count > 0)
@@ -189,6 +205,8 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var proj in options.Projects)
             {
+                if (options.AllConfigurations && !HasProjectConfiguration(proj, options.Configuration, options.Platform))
+                    continue;
                 var validationError = ProjectDiscovery.ValidateConfigurationPlatform(
                     proj, options.Configuration, options.Platform);
                 if (validationError != null)
@@ -222,6 +240,16 @@ namespace MSBuild.CompileCommands.Extractor
             var savedConfig = options.Configuration;
             var savedPlatform = options.Platform;
 
+            if (options.Strict)
+            {
+                foreach (var cp in configPlatforms)
+                {
+                    options.Configuration = cp.Configuration;
+                    options.Platform = cp.Platform;
+                    ValidateConfigurations(options);
+                }
+            }
+
             foreach (var cp in configPlatforms)
             {
                 Console.WriteLine($"  Extracting: {cp}...");
@@ -230,6 +258,8 @@ namespace MSBuild.CompileCommands.Extractor
 
                 try
                 {
+                    if (!options.Strict)
+                        ValidateConfigurations(options);
                     bool isMultiInput = options.Solutions.Length + options.Projects.Length > 1;
                     List<CompileCommand> commands;
                     if (isMultiInput)
@@ -275,7 +305,7 @@ namespace MSBuild.CompileCommands.Extractor
                 if (options.EmitCCppProperties)
                 {
                     var baseDir = Path.GetDirectoryName(Path.GetFullPath(outputPath)) ?? ".";
-                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir);
+                    VsCodeSettings.GenerateCCppProperties(outputPath, options.Platform, baseDir, allCommands);
                 }
             }
         }
@@ -286,8 +316,7 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var sln in options.Solutions)
             {
-                all.AddRange(ProjectDiscovery.GetVcProjectsFromSolution(sln)
-                    .SelectMany(p => p.ConfigurationPlatforms));
+                all.AddRange(ProjectDiscovery.GetSolution(sln).ConfigurationPlatforms);
             }
 
             foreach (var proj in options.Projects)
@@ -295,8 +324,13 @@ namespace MSBuild.CompileCommands.Extractor
                 all.AddRange(ProjectDiscovery.GetProjectConfigurations(proj));
             }
 
-            return all.Distinct().ToList();
+            return all.DistinctBy(cp => cp.ToString(), StringComparer.OrdinalIgnoreCase).ToList();
         }
+
+        static bool HasProjectConfiguration(string project, string configuration, string platform) =>
+            ProjectDiscovery.GetProjectConfigurations(project).Any(cp =>
+                cp.Configuration.Equals(configuration, StringComparison.OrdinalIgnoreCase) &&
+                cp.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase));
 
         static string GetOutputDirectory(CommandLineOptions options)
         {
@@ -333,6 +367,10 @@ namespace MSBuild.CompileCommands.Extractor
                     options.MsBuildPath!, options.Solution, options.Configuration, options.Platform,
                     options.EnableLogger, options.VcToolsInstallDir, options.VcTargetsPath,
                     clPath: options.ClPath,
+                    msbuildProperties: options.MsBuildProperties,
+                    msbuildEnv: options.MsBuildEnv,
+                    launcher: ParseLauncher(options.MsBuildLauncher),
+                    includePathOrder: ParseIncludePathOrder(options.IncludePathOrder),
                     emitDefaults: options.EmitDefaults, mergeDefaults: options.MergeDefaults);
             }
             else
@@ -358,6 +396,9 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var sln in options.Solutions)
             {
+                if (options.AllConfigurations &&
+                    !ProjectDiscovery.GetSolution(sln).HasConfiguration(options.Configuration, options.Platform))
+                    continue;
                 Console.WriteLine($"Extracting from solution: {Path.GetFileName(sln)}...");
                 try
                 {
@@ -389,6 +430,8 @@ namespace MSBuild.CompileCommands.Extractor
 
             foreach (var proj in options.Projects)
             {
+                if (options.AllConfigurations && !HasProjectConfiguration(proj, options.Configuration, options.Platform))
+                    continue;
                 Console.WriteLine($"Extracting from project: {Path.GetFileName(proj)}...");
                 try
                 {

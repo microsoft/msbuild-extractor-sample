@@ -50,6 +50,12 @@ namespace MSBuild.CompileCommands.Extractor
         ConfigurationPlatform[] ConfigurationPlatforms
     )
     {
+        public IReadOnlyDictionary<string, ConfigurationPlatform> SolutionConfigurations { get; init; } =
+            new Dictionary<string, ConfigurationPlatform>(StringComparer.OrdinalIgnoreCase);
+
+        public ConfigurationPlatform? ResolveConfiguration(string configuration, string platform) =>
+            SolutionConfigurations.TryGetValue($"{configuration}|{platform}", out var result) ? result : null;
+
         public string[] Configurations => ConfigurationPlatforms
             .Select(cp => cp.Configuration)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -64,6 +70,19 @@ namespace MSBuild.CompileCommands.Extractor
             ConfigurationPlatforms.Any(cp =>
                 cp.Configuration.Equals(configuration, StringComparison.OrdinalIgnoreCase) &&
                 cp.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public record VcSolution(
+        ConfigurationPlatform[] ConfigurationPlatforms,
+        List<VcProject> Projects)
+    {
+        public bool HasConfiguration(string configuration, string platform) =>
+            ConfigurationPlatforms.Any(cp =>
+                cp.Configuration.Equals(configuration, StringComparison.OrdinalIgnoreCase) &&
+                cp.Platform.Equals(platform, StringComparison.OrdinalIgnoreCase));
+
+        public ConfigurationPlatform? ResolveConfiguration(VcProject project, string configuration, string platform) =>
+            HasConfiguration(configuration, platform) ? project.ResolveConfiguration(configuration, platform) : null;
     }
 
     public record CompileCommand(

@@ -18,6 +18,18 @@ msbuild-extractor-sample --project myapp.vcxproj -c Debug -a x64
 msbuild-extractor-sample --solution myapp.sln -c Debug -a x64 -o compile_commands.json
 ```
 
+For solution inputs, the configuration and platform select a solution configuration.
+Each project is extracted using its corresponding project configuration mapping,
+even when the project is not selected for a solution build. Projects with no mapping
+are skipped with a warning; `--strict` treats a missing mapping as an error. For
+`--project` inputs, the requested configuration and platform are used directly.
+In out-of-process solution extraction, `Configuration` and `Platform` supplied via
+`--msbuild-property` are ignored with a warning so they cannot override the mappings.
+An `.slnx` without declared platforms defaults to the solution platform `Any CPU`,
+so select it with `-a "Any CPU"` rather than the command-line default `x64`.
+If the selected solution configuration does not exist, extraction fails and lists
+the available solution pairs.
+
 ### Auto-detect Visual Studio (no manual paths needed)
 
 ```bash
@@ -37,12 +49,19 @@ msbuild-extractor-sample --solution myapp.sln -c Debug -a x64 --validate
 ### Multi-configuration extraction
 
 ```bash
-# Extract all configurations (Debug/Release × x64/Win32/ARM64)
+# Extract all configurations declared by the project
 msbuild-extractor-sample --project myapp.vcxproj --all-configurations
 
 # Merge into single file with one entry per source file
 msbuild-extractor-sample --project myapp.vcxproj --all-configurations --merge --deduplicate
 ```
+
+For solution inputs, `--all-configurations` enumerates solution configuration pairs
+and resolves each project's mapping for each pair. With mixed inputs, each solution
+or standalone project is extracted only for its own available pairs.
+With `--strict`, all applicable pairs are validated before any output is written.
+Deduplication preferences refer to the **mapped project** configuration and
+platform, not the solution pair.
 
 ### Merge multiple solutions
 
@@ -210,6 +229,9 @@ At least one `projects` or `solutions` entry is required. All other keys are opt
 | `msBuildEnv` | object | `{}` | Environment variables for the MSBuild process as `KEY: VALUE` (merged with `--msbuild-env`). |
 
 The output includes a sentinel entry (`.msbuild-extractor-sample`) as the first element so consumers can identify the generator. Standard C++ LSP tools silently skip it since the file does not exist on disk.
+For `--c-cpp-properties`, a single mapped project platform determines the global
+IntelliSense mode. When commands contain multiple platforms, the global mode is
+only a fallback for files without matching compile commands.
 
 ## How It Works
 
