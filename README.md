@@ -82,6 +82,14 @@ msbuild-extractor-sample --solution myapp.sln --format rich -o compile_database.
 msbuild-extractor-sample --solution myapp.sln --msbuild-path "C:\VS\MSBuild\Current\Bin\MSBuild.exe" -c Debug -a x64
 ```
 
+`--vs-path` and `--vs-instance` select the Visual Studio VC targets and tools;
+in-process evaluation uses the .NET SDK's MSBuild. `--msbuild-path` selects the
+out-of-process executable, and a recognizable Visual Studio executable also selects
+that installation's VC paths unless another installation was explicitly selected.
+Missing components are reported instead of silently borrowing them from another
+installation. Explicit custom paths remain supported; a warning identifies known
+cross-installation combinations. Use `--logger` to inspect the selected paths.
+
 ### Pin a specific toolchain (custom MSBuild, VC targets, and cl.exe)
 
 Useful when the build uses a non-Visual-Studio toolchain (e.g. a package-based

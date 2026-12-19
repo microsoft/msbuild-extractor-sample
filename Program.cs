@@ -78,8 +78,31 @@ namespace MSBuild.CompileCommands.Extractor
                 devEnv.ApplyToEnvironment();
             }
 
-            // Auto-detect via vswhere if VCTargetsPath or VCToolsInstallDir are still missing
-            if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
+            // A Visual Studio MSBuild executable identifies the installation to use for
+            // missing VC paths, unless the user selected a different installation explicitly.
+            if (options.VsPath == null && options.MsBuildPath != null)
+                options.VsPath = VsWhereHelper.FindVsInstallationForMsBuild(options.MsBuildPath);
+
+            if (options.VsPath != null)
+            {
+                options.VsPath = Path.GetFullPath(options.VsPath);
+                if (!Directory.Exists(options.VsPath))
+                {
+                    Console.Error.WriteLine($"Error: Visual Studio installation not found: {options.VsPath}");
+                    Environment.Exit(1);
+                }
+
+                options.VcTargetsPath ??= VsWhereHelper.FindVCTargetsPath(options.VsPath);
+                options.VcToolsInstallDir ??= VsWhereHelper.FindVCToolsInstallDir(options.VsPath);
+                if (options.VcTargetsPath == null && options.VcToolsInstallDir == null)
+                {
+                    Console.Error.WriteLine($"Error: No VC targets or tools found in Visual Studio installation '{options.VsPath}'. Specify their paths explicitly if using a custom toolchain.");
+                    Environment.Exit(1);
+                }
+                if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
+                    Console.Error.WriteLine($"Warning: Some VC toolchain paths could not be found in Visual Studio installation '{options.VsPath}'.");
+            }
+            else if (options.VcTargetsPath == null || options.VcToolsInstallDir == null)
             {
                 var vsResult = VsWhereHelper.DetectVisualStudio(options.EnableLogger);
                 if (vsResult != null)
@@ -93,17 +116,24 @@ namespace MSBuild.CompileCommands.Extractor
                 }
             }
 
+            WarnOnMixedVisualStudioToolchains(options);
+
             // Register MSBuild early, needed for SolutionFile.Parse() in validation
             // and for in-process extraction. Out-of-process mode also needs it for
             // solution parsing even though extraction uses a separate MSBuild process.
             bool isOutOfProcess = options.MsBuildPath != null;
 
             if (options.EnableLogger)
+            {
                 Console.WriteLine(isOutOfProcess
                     ? $"Mode: Out-of-process (MSBuild: {options.MsBuildPath})"
                     : "Mode: In-process");
+                Console.WriteLine($"Visual Studio toolchain: {options.VsPath ?? "(not selected)"}");
+                Console.WriteLine($"VC targets: {options.VcTargetsPath ?? "(not selected)"}");
+                Console.WriteLine($"VC tools: {options.VcToolsInstallDir ?? "(not selected)"}");
+            }
 
-            RegisterMSBuild(options.VsPath, options.EnableLogger);
+            RegisterMSBuild(options.EnableLogger);
             SetVcTargetsPath(options.VcTargetsPath);
 
             // Validate configuration/platform
@@ -545,51 +575,28 @@ namespace MSBuild.CompileCommands.Extractor
             return Path.Combine(dir, filename);
         }
 
-        static void RegisterMSBuild(string? vsPath, bool enableLogger = false)
+        static void WarnOnMixedVisualStudioToolchains(CommandLineOptions options)
         {
-            if (vsPath != null)
+            var roots = new[]
             {
-                var possiblePaths = new[]
-                {
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin", "amd64"),
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin"),
-                    Path.Combine(vsPath, "MSBuild", "Current", "Bin", "x86"),
-                };
+                options.VsPath,
+                options.MsBuildPath == null ? null : VsWhereHelper.FindVsInstallationForMsBuild(options.MsBuildPath),
+                options.VcTargetsPath == null ? null : VsWhereHelper.FindVsInstallationForVcTargets(options.VcTargetsPath),
+                options.VcToolsInstallDir == null ? null : VsWhereHelper.FindVsInstallationForVcTools(options.VcToolsInstallDir)
+            }.Where(path => path != null).Select(path => Path.GetFullPath(path!).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-                foreach (var msbuildPath in possiblePaths)
-                {
-                    if (Directory.Exists(msbuildPath) && File.Exists(Path.Combine(msbuildPath, "MSBuild.dll")))
-                    {
-                        if (enableLogger)
-                            Console.WriteLine($"MSBuild: Using --vs-path: {msbuildPath}");
-                        MSBuildLocator.RegisterMSBuildPath(msbuildPath);
-                        return;
-                    }
-                }
+            if (roots.Length > 1)
+                Console.Error.WriteLine($"Warning: MSBuild and VC toolchain paths refer to different Visual Studio installations: {string.Join(", ", roots)}. Explicit paths are preserved.");
+        }
 
-                Console.Error.WriteLine($"Warning: Could not find MSBuild in {vsPath}, falling back to discovery");
-            }
-
-            var instances = MSBuildLocator.QueryVisualStudioInstances()
-                .Where(i => i.DiscoveryType == DiscoveryType.VisualStudioSetup)
-                .OrderByDescending(i => i.Version)
-                .ToList();
-
+        static void RegisterMSBuild(bool enableLogger = false)
+        {
+            // Visual Studio's MSBuild binaries target .NET Framework. This .NET host
+            // must load the SDK MSBuild; --vs-path selects the VC toolchain instead.
+            var instance = MSBuildLocator.RegisterDefaults();
             if (enableLogger)
-            {
-                Console.WriteLine("MSBuild Discovery:");
-                foreach (var inst in MSBuildLocator.QueryVisualStudioInstances())
-                {
-                    var marker = instances.Count > 0 && inst == instances[0] ? " <-- selected" : "";
-                    Console.WriteLine($"  [{inst.DiscoveryType}] {inst.Name} v{inst.Version} @ {inst.MSBuildPath}{marker}");
-                }
-                Console.WriteLine();
-            }
-
-            if (instances.Count > 0)
-                MSBuildLocator.RegisterInstance(instances[0]);
-            else
-                MSBuildLocator.RegisterDefaults();
+                Console.WriteLine($"In-process MSBuild: {instance.MSBuildPath}");
         }
 
         private static MsBuildLauncher ParseLauncher(string s) => s.ToLowerInvariant() switch

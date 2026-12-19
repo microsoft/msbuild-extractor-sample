@@ -255,6 +255,51 @@ namespace MSBuild.CompileCommands.Extractor
             return null;
         }
 
+        public static string? FindVsInstallationForMsBuild(string msbuildPath)
+        {
+            if (!Path.GetFileName(msbuildPath).Equals("MSBuild.exe", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var directory = Directory.GetParent(Path.GetFullPath(msbuildPath));
+            if (directory != null &&
+                (directory.Name.Equals("amd64", StringComparison.OrdinalIgnoreCase) ||
+                 directory.Name.Equals("x86", StringComparison.OrdinalIgnoreCase)))
+                directory = directory.Parent;
+
+            var root = FindInstallationRoot(directory, "Bin", "Current", "MSBuild");
+            if (root == null ||
+                !(Directory.Exists(Path.Combine(root, "Common7")) ||
+                  Directory.Exists(Path.Combine(root, "VC")) ||
+                  Directory.Exists(Path.Combine(root, "MSBuild", "Microsoft", "VC"))))
+                return null;
+            return root;
+        }
+
+        public static string? FindVsInstallationForVcTargets(string targetsPath)
+        {
+            var directory = new DirectoryInfo(Path.GetFullPath(targetsPath));
+            if (directory.Name.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+                directory = directory.Parent;
+            return FindInstallationRoot(directory, "VC", "Microsoft", "MSBuild");
+        }
+
+        public static string? FindVsInstallationForVcTools(string toolsPath)
+        {
+            var directory = new DirectoryInfo(Path.GetFullPath(toolsPath));
+            return FindInstallationRoot(directory.Parent, "MSVC", "Tools", "VC");
+        }
+
+        private static string? FindInstallationRoot(DirectoryInfo? directory, params string[] parents)
+        {
+            foreach (var name in parents)
+            {
+                if (directory == null || !directory.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    return null;
+                directory = directory.Parent;
+            }
+            return directory?.FullName;
+        }
+
         public static string? FindVCToolsInstallDir(string vsInstallPath)
         {
             var msvcRoot = Path.Combine(vsInstallPath, "VC", "Tools", "MSVC");
